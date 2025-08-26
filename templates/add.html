@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Add New User - Face Recognition Attendance System</title>
+    <!-- Bootstrap CSS -->
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
+    <!-- Google Material Icons -->
+    <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+    <!-- Custom CSS -->
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body>
+    <header class="bg-primary text-white text-center py-4">
+        <h1 class="display-4">Add New User</h1>
+        <p class="lead">Capture face images for a new user</p>
+    </header>
+
+    <main class="container my-5">
+        {% if mess %}
+        <div class="alert alert-danger text-center" role="alert" aria-live="assertive">
+            {{ mess }}
+        </div>
+        {% endif %}
+
+        <div class="card shadow-sm">
+            <div class="card-header bg-danger text-white d-flex align-items-center">
+                <h2 class="mb-0">Capture Face</h2>
+                <span class="material-icons ms-2">photo_camera</span>
+            </div>
+            <div class="card-body text-center">
+                <img src="{{ url_for('add_stream') }}" class="img-fluid mb-3" alt="Video Stream for capturing face" aria-label="Live video feed for capturing face">
+                <a href="{{ url_for('home') }}" class="btn btn-secondary btn-lg">Back to Home</a>
+            </div>
+        </div>
+    </main>
+
+    <!-- Bootstrap JS and Popper.js -->
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
+</body>
+</html>
