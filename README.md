@@ -206,3 +206,4 @@ Haar Cascade Classifier from OpenCV’s official repository.
 Inspired by real-world attendance automation needs.
 # FACE_RECOGNITION_ATTENDANCE_SYSTEM.
 # FACE_RECOGNITION_ATTENDANCE_SYSTEM.
+# FACE_RECOGNITION_ATTENDANCE_SYSTEM.
