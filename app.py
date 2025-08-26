@@ -1,286 +1,329 @@
+from flask import Flask, request, render_template, redirect, url_for, Response
+from datetime import date, datetime
+from sklearn.neighbors import KNeighborsClassifier
 import cv2
 import os
-from flask import Flask, request, render_template, Response
-from datetime import date, datetime
 import numpy as np
-from sklearn.neighbors import KNeighborsClassifier
 import pandas as pd
 import joblib
-from pathlib import Path
-import re
+import pywhatkit as kit
+import threading
 
 app = Flask(__name__)
+print("http://localhost:5000/")
 
-# Configuration
-N_IMAGES = 10  # Number of images to capture for each user
-BASE_DIR = Path(__file__).parent
-STATIC_DIR = BASE_DIR / "static"
-FACES_DIR = STATIC_DIR / "faces"
-ATTENDANCE_DIR = BASE_DIR / "Attendance"
-BACKGROUND_IMAGE_PATH = BASE_DIR / "background.png"
-MODEL_PATH = STATIC_DIR / "face_recognition_model.pkl"
-CASCADE_PATH = BASE_DIR / "haarcascade_frontalface_default.xml"
+# -------------------------
+# Configuration / Globals
+# -------------------------
+nimgs = 10
+datetoday = date.today().strftime("%m_%d_%y")
+datetoday2 = date.today().strftime("%d-%B-%Y")
+MODEL_PATH = 'static/face_recognition_model.pkl'
 
-# Initialize directories and files
-def initialize_system():
-    """Create necessary directories and initialize attendance CSV."""
+face_detector = cv2.CascadeClassifier('haarcascade_frontalface_default.xml')
+
+os.makedirs("Attendance", exist_ok=True)
+os.makedirs("static/faces", exist_ok=True)
+
+# Create today's attendance file header if missing
+attendance_path = f'Attendance/Attendance-{datetoday}.csv'
+if not os.path.exists(attendance_path):
+    with open(attendance_path, 'w') as f:
+        f.write('Name,Roll,WhatsApp,Time,Accuracy,Percentage\n')
+
+# Create users.csv if missing
+if not os.path.exists("users.csv"):
+    with open("users.csv", "w") as f:
+        f.write("Name,Roll,WhatsApp\n")
+
+# -------------------------
+# Utility functions
+# -------------------------
+
+def normalize_whatsapp(number: str) -> str | None:
+    """Return digits only (without +) or None if invalid."""
+    if number is None:
+        return None
+    s = str(number).strip()
+    s = s.replace('+', '').replace(' ', '').replace('-', '').replace('(', '').replace(')', '')
+    if s.isdigit():
+        return s
+    return None
+
+def get_user_whatsapp(roll):
+    """Return normalized WhatsApp number or None."""
     try:
-        for directory in [ATTENDANCE_DIR, STATIC_DIR, FACES_DIR]:
-            directory.mkdir(exist_ok=True)
-        
-        datetoday = date.today().strftime("%m_%d_%y")
-        attendance_file = ATTENDANCE_DIR / f"Attendance-{datetoday}.csv"
-        if not attendance_file.exists():
-            with open(attendance_file, "w") as f:
-                f.write("Name,Roll,Time")
-    except Exception as e:
-        print(f"Error initializing system: {e}")
-        raise
-
-# Load face detector
-try:
-    face_detector = cv2.CascadeClassifier(str(CASCADE_PATH))
-    if face_detector.empty():
-        raise ValueError("Failed to load Haar cascade classifier")
-except Exception as e:
-    print(f"Error loading face detector: {e}")
-    raise
-
-def total_registered_users():
-    """Return the number of registered users."""
-    return len([d for d in FACES_DIR.iterdir() if d.is_dir()])
+        df = pd.read_csv("users.csv")
+        row = df[df["Roll"].astype(str) == str(roll)]
+        if not row.empty:
+            return normalize_whatsapp(str(row.iloc[0]["WhatsApp"]))
+    except Exception:
+        return None
+    return None
 
 def extract_faces(img):
-    """Extract faces from an image using Haar cascade."""
-    try:
-        if img is None or len(img.shape) < 2:
-            return []
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        faces = face_detector.detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5, minSize=(20, 20))
-        return faces
-    except Exception as e:
-        print(f"Error in face extraction: {e}")
-        return []
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    faces = face_detector.detectMultiScale(gray, 1.2, 5, minSize=(20, 20))
+    return faces
 
-def identify_face(face_array):
-    """Identify a face using the trained KNN model."""
+def load_model_safe():
+    if os.path.exists(MODEL_PATH):
+        try:
+            return joblib.load(MODEL_PATH)
+        except Exception as e:
+            print("Error loading model:", e)
+    return None
+
+def identify_face(facearray):
+    model = load_model_safe()
+    if model is None:
+        return None, 0.0
     try:
-        model = joblib.load(MODEL_PATH)
-        return model.predict(face_array)[0]
+        proba = model.predict_proba(facearray)[0]
+        pred = model.predict(facearray)[0]
+        accuracy = float(np.max(proba) * 100)
+        return pred, round(accuracy, 2)
     except Exception as e:
-        print(f"Error identifying face: {e}")
-        return None
+        print("Recognition error:", e)
+        return None, 0.0
 
 def train_model():
-    """Train the KNN model with face data."""
-    faces = []
-    labels = []
-    try:
-        for user_dir in FACES_DIR.iterdir():
-            if not user_dir.is_dir():
-                continue
-            user = user_dir.name
-            for img_path in user_dir.glob("*.jpg"):
-                img = cv2.imread(str(img_path))
-                if img is None:
+    faces, labels = [], []
+    userlist = os.listdir('static/faces')
+    for user in userlist:
+        user_folder = f'static/faces/{user}'
+        for imgname in os.listdir(user_folder):
+            img_path = os.path.join(user_folder, imgname)
+            img = cv2.imread(img_path)
+            if img is not None:
+                try:
+                    img = cv2.resize(img, (50, 50)).flatten()
+                    faces.append(img)
+                    labels.append(user)
+                except Exception:
                     continue
-                resized_face = cv2.resize(img, (50, 50))
-                faces.append(resized_face.ravel())
-                labels.append(user)
-        
-        if not faces:
-            print("No face data found for training")
-            return
-        
+    if faces and labels:
         faces = np.array(faces)
-        knn = KNeighborsClassifier(n_neighbors=5)
+        knn = KNeighborsClassifier(n_neighbors=5, weights='distance')
         knn.fit(faces, labels)
         joblib.dump(knn, MODEL_PATH)
-        print("Model training completed")
-    except Exception as e:
-        print(f"Error training model: {e}")
+        print("Model trained and saved.")
+    else:
+        print("No faces found to train.")
 
-def extract_attendance():
-    """Read attendance data from CSV."""
-    datetoday = date.today().strftime("%m_%d_%y")
-    attendance_file = ATTENDANCE_DIR / f"Attendance-{datetoday}.csv"
+def calculate_percentage_for_roll(roll):
     try:
-        df = pd.read_csv(attendance_file)
-        return df["Name"], df["Roll"], df["Time"], len(df)
-    except FileNotFoundError:
-        return [], [], [], 0
-    except Exception as e:
-        print(f"Error reading attendance: {e}")
-        return [], [], [], 0
+        df_all = pd.read_csv(attendance_path)
+    except Exception:
+        return 0.0
+    total_entries = df_all.shape[0]
+    if total_entries == 0:
+        return 0.0
+    user_entries = df_all[df_all["Roll"].astype(str) == str(roll)].shape[0]
+    return round((user_entries / total_entries) * 100, 2)
 
-def add_attendance(name):
-    """Add an attendance record to the CSV."""
+def append_attendance_row(username, userid, whatsapp, current_time, accuracy, percentage):
+    with open(attendance_path, 'a') as f:
+        f.write(f'{username},{userid},{whatsapp or ""},{current_time},{accuracy},{percentage}\n')
+
+def send_whatsapp_async(to_number_digits, message):
+    def _worker(number, msg):
+        try:
+            if not number:
+                print("No WhatsApp number provided; skipping message.")
+                return
+            target = f"+{number}"
+            kit.sendwhatmsg_instantly(target, msg, wait_time=10, tab_close=True, close_time=3)
+            print("WhatsApp sent to", target)
+        except Exception as e:
+            print("Failed to send WhatsApp:", e)
+    t = threading.Thread(target=_worker, args=(to_number_digits, message), daemon=True)
+    t.start()
+
+def add_attendance(name_label, accuracy):
+    if not name_label:
+        return
     try:
-        username, userid = name.split("_")
-        current_time = datetime.now().strftime("%H:%M:%S")
-        datetoday = date.today().strftime("%m_%d_%y")
-        attendance_file = ATTENDANCE_DIR / f"Attendance-{datetoday}.csv"
-        
-        df = pd.read_csv(attendance_file)
-        if int(userid) not in df["Roll"].values:
-            with open(attendance_file, "a") as f:
-                f.write(f"\n{username},{userid},{current_time}")
-    except Exception as e:
-        print(f"Error adding attendance: {e}")
-
-def get_all_users():
-    """Get list of all registered users."""
+        username, userid = name_label.split('_', 1)
+    except Exception:
+        print("Invalid label format:", name_label)
+        return
     try:
-        user_dirs = [d for d in FACES_DIR.iterdir() if d.is_dir()]
-        names = []
-        rolls = []
-        for user_dir in user_dirs:
-            name, roll = user_dir.name.split("_")
-            names.append(name)
-            rolls.append(roll)
-        return user_dirs, names, rolls, len(user_dirs)
-    except Exception as e:
-        print(f"Error getting users: {e}")
-        return [], [], [], 0
+        df = pd.read_csv(attendance_path)
+    except Exception:
+        with open(attendance_path, 'w') as f:
+            f.write('Name,Roll,WhatsApp,Time,Accuracy,Percentage\n')
+        df = pd.read_csv(attendance_path)
 
-def sanitize_input(text):
-    """Sanitize user input to prevent invalid filenames."""
-    return re.sub(r"[^\w\s-]", "", text).strip()
+    if str(userid) in df['Roll'].astype(str).values:
+        return
 
-@app.route("/")
+    current_time = datetime.now().strftime("%H:%M:%S")
+    whatsapp_digits = get_user_whatsapp(userid)
+    percentage = calculate_percentage_for_roll(userid)
+
+    append_attendance_row(username, userid, whatsapp_digits, current_time, accuracy, percentage)
+
+    if whatsapp_digits:
+        msg = f"Hello {username}, your attendance is marked ✅ at {current_time}. Current %: {percentage}"
+        send_whatsapp_async(whatsapp_digits, msg)
+
+# -------------------------
+# Routes
+# -------------------------
+
+@app.route('/')
 def home():
-    """Render the home page with attendance data."""
-    names, rolls, times, length = extract_attendance()
-    return render_template(
-        "home.html",
-        names=names,
-        rolls=rolls,
-        times=times,
-        l=length,
-        totalreg=total_registered_users(),
-        datetoday2=date.today().strftime("%d-%B-%Y")
-    )
-
-def generate_frames():
-    """Generate video frames for streaming."""
     try:
-        cap = cv2.VideoCapture(0)
+        df = pd.read_csv(attendance_path)
+        records = df.to_dict(orient='records')
+    except Exception:
+        records = []
+    total_reg = len(os.listdir('static/faces'))
+    return render_template('home.html', names=[r.get('Name') for r in records],
+                           rolls=[r.get('Roll') for r in records],
+                           times=[r.get('Time') for r in records],
+                           l=len(records), totalreg=total_reg, datetoday2=datetoday2)
+
+@app.route('/add', methods=['POST'])
+def add():
+    newusername = request.form.get('newusername', '').strip()
+    newuserid = request.form.get('newuserid', '').strip()
+    whatsapp = request.form.get('whatsapp', '').strip()
+
+    if not (newusername and newuserid):
+        return "Missing Name or Roll number!", 400
+
+    # Normalize WhatsApp (digits only)
+    w_digits = ''.join(filter(str.isdigit, whatsapp)) if whatsapp else ''
+
+    # Load or create CSV
+    if os.path.exists("users.csv"):
+        df_users = pd.read_csv("users.csv", dtype=str).fillna('')
+    else:
+        df_users = pd.DataFrame(columns=["Name", "Roll", "WhatsApp"])
+
+    # Clean CSV values
+    df_users['Name'] = df_users['Name'].str.strip().str.lower()
+    df_users['Roll'] = df_users['Roll'].str.strip()
+    df_users['WhatsApp'] = df_users['WhatsApp'].str.strip()
+
+    # Clean input values
+    newusername_clean = newusername.lower()
+    newuserid_clean = newuserid
+
+    # Check duplicates individually
+    if (df_users['Name'] == newusername_clean).any():
+        return "Duplicate Name found!", 400
+    if (df_users['Roll'] == newuserid_clean).any():
+        return "Duplicate Roll number found!", 400
+    if w_digits and (df_users['WhatsApp'] == w_digits).any():
+        return "Duplicate WhatsApp number found!", 400
+
+    # Append new user using pd.concat (instead of deprecated append)
+    new_row = pd.DataFrame([{"Name": newusername, "Roll": newuserid, "WhatsApp": w_digits}])
+    df_users = pd.concat([df_users, new_row], ignore_index=True)
+    df_users.to_csv("users.csv", index=False)
+
+    # Create folder and capture images
+    user_folder = f'static/faces/{newusername}_{newuserid}'
+    os.makedirs(user_folder, exist_ok=True)
+
+    i, j = 0, 0
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        return "Camera not accessible", 500
+
+    while i < nimgs:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        faces = extract_faces(frame)
+        for (x, y, w, h) in faces:
+            if j % 5 == 0:
+                cv2.imwrite(os.path.join(user_folder, f'{newusername}_{i}.jpg'), frame[y:y+h, x:x+w])
+                i += 1
+            j += 1
+        if cv2.waitKey(1) == 27:
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+    train_model()
+
+    # Send WhatsApp message to new user
+    if w_digits:
+        msg = f"Hello {newusername}, your account is registered successfully."
+        send_whatsapp_async(w_digits, msg)
+
+    return redirect(url_for('home'))
+
+
+@app.route('/start')
+def start():
+    if not os.path.exists(MODEL_PATH):
+        try:
+            df = pd.read_csv(attendance_path)
+            records = df.to_dict(orient='records')
+        except Exception:
+            records = []
+        total_reg = len(os.listdir('static/faces'))
+        return render_template('home.html', names=[r.get('Name') for r in records],
+                               rolls=[r.get('Roll') for r in records],
+                               times=[r.get('Time') for r in records],
+                               l=len(records), totalreg=total_reg, datetoday2=datetoday2,
+                               mess="No trained model found. Please add a new face.")
+    return render_template('camera.html')
+
+@app.route('/video_feed')
+def video_feed():
+    def gen():
+        cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
         if not cap.isOpened():
-            print("Error: Could not open webcam")
+            print("Camera not accessible")
             return
-        
+
         while True:
             ret, frame = cap.read()
             if not ret:
                 break
-            
+
             faces = extract_faces(frame)
             if len(faces) > 0:
-                (x, y, w, h) = faces[0]
-                cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 0, 255), 2)
-                face = cv2.resize(frame[y:y+h, x:x+w], (50, 50))
-                identified_person = identify_face(face.reshape(1, -1))
-                if identified_person:
-                    add_attendance(identified_person)
-                    cv2.putText(
-                        frame, f"{identified_person}", (x, y-15),
-                        cv2.FONT_HERSHEY_COMPLEX, 1, (255, 255, 255), 1
-                    )
-            
-            ret, buffer = cv2.imencode(".jpg", frame)
-            frame = buffer.tobytes()
-            yield (b"--frame\r\n"
-                   b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
-    
-    except Exception as e:
-        print(f"Error in video stream: {e}")
-    finally:
+                x, y, w, h = faces[0]
+                cv2.rectangle(frame, (x, y), (x + w, y + h), (86, 32, 251), 2)
+                try:
+                    crop = cv2.resize(frame[y:y+h, x:x+w], (50, 50)).flatten().reshape(1, -1)
+                    person, accuracy = identify_face(crop)
+                except Exception:
+                    person, accuracy = None, 0.0
+                if person:
+                    add_attendance(person, accuracy)
+                    cv2.putText(frame, f"{person} ({accuracy:.2f}%)", (x, y - 10),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+
+            ret2, buffer = cv2.imencode('.jpg', frame)
+            if not ret2:
+                continue
+            yield (b'--frame\r\n' b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+
         cap.release()
+        cv2.destroyAllWindows()
 
-@app.route("/start")
-def start():
-    """Start face recognition and stream video."""
-    if not MODEL_PATH.exists():
-        names, rolls, times, length = extract_attendance()
-        return render_template(
-            "home.html",
-            names=names,
-            rolls=rolls,
-            times=times,
-            l=length,
-            totalreg=total_registered_users(),
-            datetoday2=date.today().strftime("%d-%B-%Y"),
-            mess="No trained model found. Please add a new face."
-        )
-    return Response(generate_frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    return Response(gen(), mimetype='multipart/x-mixed-replace; boundary=frame')
 
-@app.route("/add", methods=["GET", "POST"])
-def add():
-    """Add a new user and capture face images."""
-    if request.method == "GET":
-        return render_template("add.html")  # Assumes add.html exists for user input
-    
-    newusername = sanitize_input(request.form.get("newusername", ""))
-    newuserid = sanitize_input(request.form.get("newuserid", ""))
-    if not newusername or not newuserid:
-        return render_template(
-            "add.html",
-            mess="Invalid username or user ID"
-        )
-    
-    userimagefolder = FACES_DIR / f"{newusername}_{newuserid}"
-    userimagefolder.mkdir(exist_ok=True)
-    
+@app.route('/reports')
+def reports():
     try:
-        cap = cv2.VideoCapture(0)
-        if not cap.isOpened():
-            return render_template(
-                "add.html",
-                mess="Could not access webcam"
-            )
-        
-        i, j = 0, 0
-        while i < N_IMAGES:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            
-            faces = extract_faces(frame)
-            for (x, y, w, h) in faces:
-                cv2.rectangle(frame, (x, y), (x+w, y+h), (255, 0, 20), 2)
-                if j % 5 == 0:
-                    img_name = f"{newusername}_{i}.jpg"
-                    cv2.imwrite(str(userimagefolder / img_name), frame[y:y+h, x:x+w])
-                    i += 1
-                j += 1
-            
-            ret, buffer = cv2.imencode(".jpg", frame)
-            frame = buffer.tobytes()
-            yield (b"--frame\r\n"
-                   b"Content-Type: image/jpeg\r\n\r\n" + frame + b"\r\n")
-        
-        train_model()
-    except Exception as e:
-        print(f"Error adding user: {e}")
-    finally:
-        cap.release()
-    
-    names, rolls, times, length = extract_attendance()
-    return render_template(
-        "home.html",
-        names=names,
-        rolls=rolls,
-        times=times,
-        l=length,
-        totalreg=total_registered_users(),
-        datetoday2=date.today().strftime("%d-%B-%Y")
-    )
+        df = pd.read_csv(attendance_path)
+        records = df.to_dict(orient="records")
+    except Exception:
+        records = []
+    return render_template("reports.html", records=records, today=datetoday2)
 
-@app.route("/add_stream")
-def add_stream():
-    """Stream video for adding a new user."""
-    return Response(add(), mimetype="multipart/x-mixed-replace; boundary=frame")
-
+# -------------------------
+# Run
+# -------------------------
 if __name__ == "__main__":
-    initialize_system()
     app.run(debug=True, host="0.0.0.0", port=5000)
